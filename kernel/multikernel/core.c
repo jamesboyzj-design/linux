@@ -132,6 +132,7 @@ void mk_instance_put(struct mk_instance *instance)
 	if (instance)
 		kref_put(&instance->refcount, mk_instance_release);
 }
+EXPORT_SYMBOL_GPL(mk_instance_put);
 
 static void mk_halted_work_fn(struct work_struct *work);
 
@@ -276,6 +277,7 @@ struct mk_instance *mk_instance_find(int mk_id)
 
 	return instance;
 }
+EXPORT_SYMBOL_GPL(mk_instance_find);
 
 /*
  * A holder of a reference asks whether its instance was destroyed

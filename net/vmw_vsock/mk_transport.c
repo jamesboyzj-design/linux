@@ -12,8 +12,8 @@
  * child is the ID it got here, whatever IDs the sender writes; see
  * mk_msg_handler_t.
  *
- * There is no flow control: a sender is never held back, and what a socket
- * has not read yet is queued without bound.
+ * The shared ring limits outstanding messages. Unread socket data is
+ * still queued without a per-socket receive window.
  */
 
 #define pr_fmt(fmt) "mk_vsock: " fmt
@@ -38,6 +38,8 @@ static struct vsock_transport mk_transport;
 /* What a socket received and has not read yet */
 struct mk_vsock_sock {
 	struct sk_buff_head rx_queue;
+	struct delayed_work tx_work;
+	struct sock *sk;
 };
 
 static struct mk_vsock_sock *mk_vsock_sk(struct vsock_sock *vsk)
@@ -101,6 +103,8 @@ static void mk_vsock_send_rst(const struct virtio_vsock_hdr *to)
 		mk_vsock_send(&hdr, sizeof(hdr));
 }
 
+static void mk_transport_tx_work(struct work_struct *work);
+
 static int mk_transport_init(struct vsock_sock *vsk, struct vsock_sock *psk)
 {
 	struct mk_vsock_sock *mk_vsk;
@@ -110,6 +114,8 @@ static int mk_transport_init(struct vsock_sock *vsk, struct vsock_sock *psk)
 		return -ENOMEM;
 
 	skb_queue_head_init(&mk_vsk->rx_queue);
+	mk_vsk->sk = sk_vsock(vsk);
+	INIT_DELAYED_WORK(&mk_vsk->tx_work, mk_transport_tx_work);
 	vsk->trans = mk_vsk;
 	return 0;
 }
@@ -121,6 +127,7 @@ static void mk_transport_destruct(struct vsock_sock *vsk)
 	if (!mk_vsk)
 		return;
 
+	disable_delayed_work_sync(&mk_vsk->tx_work);
 	skb_queue_purge(&mk_vsk->rx_queue);
 	kfree(mk_vsk);
 	vsk->trans = NULL;
@@ -128,6 +135,7 @@ static void mk_transport_destruct(struct vsock_sock *vsk)
 
 static void mk_transport_release(struct vsock_sock *vsk)
 {
+	disable_delayed_work_sync(&mk_vsock_sk(vsk)->tx_work);
 	if (vsk->sk.sk_state == TCP_ESTABLISHED)
 		mk_vsock_send_ctrl(vsk, VIRTIO_VSOCK_OP_SHUTDOWN,
 				   VIRTIO_VSOCK_SHUTDOWN_RCV |
@@ -167,6 +175,17 @@ static ssize_t mk_transport_stream_enqueue(struct vsock_sock *vsk,
 	else
 		ret = -EFAULT;
 	kfree(hdr);
+	/*
+	 * A competing stream may have taken the last slot after the space
+	 * check. Rewind the iterator and let af_vsock check space again; its
+	 * existing wait loop handles blocking, signals and timeouts.
+	 */
+	if (ret == -ENOSPC) {
+		iov_iter_revert(&msg->msg_iter, len);
+		return 0;
+	}
+	if (!ret)
+		schedule_delayed_work(&mk_vsock_sk(vsk)->tx_work, 1);
 	return ret ? ret : len;
 }
 
@@ -214,9 +233,66 @@ static s64 mk_transport_stream_has_data(struct vsock_sock *vsk)
 	return data;
 }
 
+static unsigned long kicks, wakes;
+module_param(kicks, ulong, 0444);
+module_param(wakes, ulong, 0444);
+
+static s64 mk_transport_tx_space(struct vsock_sock *vsk, bool retry)
+{
+	struct mk_instance *peer;
+	struct mk_ipi_ring *ring;
+	unsigned int head, tail, used, free_slots;
+	s64 space = 0;
+
+	peer = mk_instance_find(vsk->remote_addr.svm_cid);
+	if (!peer)
+		return 0;
+
+	ring = READ_ONCE(peer->chan.tx);
+	if (ring && READ_ONCE(peer->state) == MK_STATE_ACTIVE &&
+	    !READ_ONCE(peer->chan.silent)) {
+		head = atomic_read(&ring->head);
+		tail = atomic_read_acquire(&ring->tail);
+		used = (head - tail) & (MK_IPI_RING_SIZE - 1);
+		/* Leave room for connection and shutdown messages. */
+		free_slots = MK_IPI_RING_SIZE - 1 - used;
+		free_slots -= min(free_slots, 8U);
+		space = free_slots *
+			(MK_VSOCK_MAX_PKT_SIZE - sizeof(struct virtio_vsock_hdr));
+		if (!space || (retry && used)) {
+			/*
+			 * A full deferred queue can leave published slots
+			 * behind after the receiver cleared its pending bit.
+			 * Reassert the doorbell without taking a ring slot.
+			 */
+			if (retry) {
+				WRITE_ONCE(kicks, READ_ONCE(kicks) + 1);
+				mk_doorbell_ring(peer, MK_DOORBELL_LINE_MSG);
+			}
+			schedule_delayed_work(&mk_vsock_sk(vsk)->tx_work, 1);
+		}
+	}
+
+	mk_instance_put(peer);
+	return space;
+}
+
 static s64 mk_transport_stream_has_space(struct vsock_sock *vsk)
 {
-	return MK_VSOCK_BUF_SIZE;
+	return mk_transport_tx_space(vsk, false);
+}
+
+/* The consumer runs in another kernel and cannot wake our wait queue. */
+static void mk_transport_tx_work(struct work_struct *work)
+{
+	struct mk_vsock_sock *ms = container_of(to_delayed_work(work),
+					       struct mk_vsock_sock, tx_work);
+	struct sock *sk = ms->sk;
+
+	if (mk_transport_tx_space(vsock_sk(sk), true)) {
+		WRITE_ONCE(wakes, READ_ONCE(wakes) + 1);
+		sk->sk_write_space(sk);
+	}
 }
 
 static u64 mk_transport_stream_rcvhiwat(struct vsock_sock *vsk)
@@ -244,7 +320,7 @@ static int mk_transport_notify_poll_in(struct vsock_sock *vsk, size_t target,
 static int mk_transport_notify_poll_out(struct vsock_sock *vsk, size_t target,
 					bool *space_avail_now)
 {
-	*space_avail_now = true;
+	*space_avail_now = mk_transport_stream_has_space(vsk) > 0;
 	return 0;
 }
 
@@ -345,6 +421,7 @@ static int mk_vsock_rx_request(struct sock *sk, const struct virtio_vsock_hdr *h
 		return ret;
 	}
 	vchild->transport = &mk_transport;
+	vchild->transport_type = VSOCK_TRANSPORT_MULTIKERNEL;
 
 	vsock_insert_connected(vchild);
 	vsock_enqueue_accept(sk, child);
